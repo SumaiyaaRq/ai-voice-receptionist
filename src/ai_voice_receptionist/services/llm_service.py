@@ -239,6 +239,7 @@ tools = types.Tool(function_declarations=[check_availability_tool , book_appoint
 chats = {}
 pending_cancellations = {}
 pending_reschedules = {}
+MAX_TOOL_ROUNDS = 5
 # pending_reschedule_appointments = {}
 
 def reset_session(session_id: str) -> bool:
@@ -326,18 +327,23 @@ def generate_response(message: str, session_id: str) -> str:
     if session_id not in chats:
         try:
             chats[session_id] = client.chats.create(
-            model="gemini-2.5-flash",
-            config={
-                "system_instruction": SYSTEM_INSTRUCTION,
-                "tools": [tools],
-            },
-        )
-        except APIError as exc:
+                model="gemini-2.5-flash",
+                config={
+                    "system_instruction": SYSTEM_INSTRUCTION,
+                    "tools": [tools],
+                },
+            )
+
+        except APIError:
             logger.exception(
-            "Gemini chat initialization failed for session %s",
-            session_id
-        )
-        return "I'm having trouble connecting to the AI service. Please try again shortly."
+                "Gemini chat initialization failed for session %s",
+                session_id
+            )
+
+            return (
+                "I'm having trouble connecting to the AI service. "
+                "Please try again shortly."
+            )
 
     chat = chats[session_id]
 
@@ -438,231 +444,256 @@ def generate_response(message: str, session_id: str) -> str:
     # ---------------------------------------------------------
     # VALIDATE GEMINI RESPONSE
     # ---------------------------------------------------------
+    executed_bookings = {}
+    for tool_round in range(MAX_TOOL_ROUNDS + 1):
 
-    if not response.candidates or not response.candidates[0].content:
+        if not response.candidates or not response.candidates[0].content:
 
-        logger.warning(
-            "Gemini returned an empty response for session %s",
-            session_id
-        )
-
-        return "I couldn't generate a response. Please try again."
-
-    parts = response.candidates[0].content.parts or []
-
-    function_call = None
-
-    for part in parts:
-
-        if part.function_call:
-            function_call = part.function_call
-            break
-
-    # ---------------------------------------------------------
-    # HANDLE FUNCTION CALL
-    # ---------------------------------------------------------
-
-    if function_call:
-
-        # -----------------------------------------------------
-        # VALIDATE APPOINTMENT DATE
-        # -----------------------------------------------------
-
-        if function_call.name == "validate_appointment_date":
-
-            appointment_date = function_call.args["date"]
-
-            result = validate_appointment_date(appointment_date)
-
-        # -----------------------------------------------------
-        # CHECK AVAILABILITY
-        # -----------------------------------------------------
-
-        elif function_call.name == "check_availability":
-
-            appointment_date = function_call.args["date"]
-            appointment_time = function_call.args["time"]
-
-            result = check_availability(
-                appointment_date,
-                appointment_time
+            logger.warning(
+                "Gemini returned an empty response for session %s",
+                session_id
             )
 
-        # -----------------------------------------------------
-        # BOOK APPOINTMENT
-        # -----------------------------------------------------
+            return "I couldn't generate a response. Please try again."
 
-        elif function_call.name == "book_appointment":
+        parts = response.candidates[0].content.parts or []
 
-            appointment_date = function_call.args["date"]
-            appointment_time = function_call.args["time"]
-            customer_name = function_call.args["customer_name"]
+        function_call = None
 
-            result = book_appointment(
-                appointment_date,
-                appointment_time,
-                customer_name
-            )
+        for part in parts:
 
-        # -----------------------------------------------------
-        # LOOK UP APPOINTMENT
-        # -----------------------------------------------------
+            if part.function_call:
+                function_call = part.function_call
+                break
 
-        elif function_call.name == "get_appointment_by_id":
+        # ---------------------------------------------------------
+        # HANDLE FUNCTION CALL
+        # ---------------------------------------------------------
 
-            appointment_id = function_call.args["appointment_id"]
+        if function_call:
 
-            result = get_appointment_by_id(
-                appointment_id
-            )
-
-        # -----------------------------------------------------
-        # PREPARE RESCHEDULING
-        # -----------------------------------------------------
-
-        elif function_call.name == "prepare_reschedule":
-
-            appointment_id = function_call.args["appointment_id"]
-            new_date = function_call.args["new_date"]
-            new_time = function_call.args["new_time"]
-
-            appointment = get_appointment_by_id(
-                appointment_id
-            )
-
-            if not appointment:
-
-                result = {
-                    "success": False,
-                    "message": (
-                        f"No appointment was found "
-                        f"with ID {appointment_id}."
-                    )
-                }
-
-            elif appointment["status"] != "booked":
-
-                result = {
-                    "success": False,
-                    "message": (
-                        "This appointment is not currently booked."
-                    )
-                }
-
-            else:
-
-                availability = check_availability(
-                    new_date,
-                    new_time
+            if tool_round >= MAX_TOOL_ROUNDS:
+                logger.warning(
+                    "Tool execution limit reached for session %s",
+                    session_id
                 )
 
-                if availability != "available":
+                return (
+                    "I couldn't complete your request within the "
+                    "allowed number of steps. Please check your "
+                    "appointment status before trying again."
+                )
+
+            logger.info(
+                "Tool round %s/%s | Session: %s | Function: %s",
+                tool_round + 1,
+                MAX_TOOL_ROUNDS,
+                session_id,
+                function_call.name
+            )
+            # -----------------------------------------------------
+            # VALIDATE APPOINTMENT DATE
+            # -----------------------------------------------------
+
+            if function_call.name == "validate_appointment_date":
+
+                appointment_date = function_call.args["date"]
+
+                result = validate_appointment_date(appointment_date)
+
+            # -----------------------------------------------------
+            # CHECK AVAILABILITY
+            # -----------------------------------------------------
+
+            elif function_call.name == "check_availability":
+
+                appointment_date = function_call.args["date"]
+                appointment_time = function_call.args["time"]
+
+                result = check_availability(
+                    appointment_date,
+                    appointment_time
+                )
+
+
+            # -----------------------------------------------------
+            # BOOK APPOINTMENT
+            # -----------------------------------------------------
+
+            elif function_call.name == "book_appointment":
+
+                appointment_date = function_call.args["date"]
+                appointment_time = function_call.args["time"]
+                customer_name = function_call.args["customer_name"]
+
+                booking_key = (
+                    appointment_date,
+                    appointment_time,
+                    customer_name.strip().lower()
+                )
+
+                if booking_key in executed_bookings:
+
+                    logger.warning(
+                        "Repeated booking call prevented for session %s",
+                        session_id
+                    )
+
+                    result = executed_bookings[booking_key]
+
+                else:
+
+                    result = book_appointment(
+                        appointment_date,
+                        appointment_time,
+                        customer_name
+                    )
+
+                    executed_bookings[booking_key] = result
+            # -----------------------------------------------------
+            # LOOK UP APPOINTMENT
+            # -----------------------------------------------------
+
+            elif function_call.name == "get_appointment_by_id":
+
+                appointment_id = function_call.args["appointment_id"]
+
+                result = get_appointment_by_id(
+                    appointment_id
+                )
+
+            # -----------------------------------------------------
+            # PREPARE RESCHEDULING
+            # -----------------------------------------------------
+
+            elif function_call.name == "prepare_reschedule":
+
+                appointment_id = function_call.args["appointment_id"]
+                new_date = function_call.args["new_date"]
+                new_time = function_call.args["new_time"]
+
+                appointment = get_appointment_by_id(
+                    appointment_id
+                )
+
+                if not appointment:
 
                     result = {
                         "success": False,
                         "message": (
-                            "The requested new appointment slot "
-                            "is not available."
+                            f"No appointment was found "
+                            f"with ID {appointment_id}."
+                        )
+                    }
+
+                elif appointment["status"] != "booked":
+
+                    result = {
+                        "success": False,
+                        "message": (
+                            "This appointment is not currently booked."
                         )
                     }
 
                 else:
 
-                    pending_reschedules[session_id] = {
-                        "appointment_id": appointment_id,
-                        "new_date": new_date,
-                        "new_time": new_time
-                    }
-
-                    logger.info(
-                        "Reschedule confirmation requested for appointment %s",
-                        appointment_id
+                    availability = check_availability(
+                        new_date,
+                        new_time
                     )
 
-                    return (
-                        f"The appointment for {appointment['customer_name']} "
-                        f"on {appointment['appointment_date']} at "
-                        f"{appointment['appointment_time']} will be "
-                        f"rescheduled to {new_date} at {new_time}. "
-                        "Is this correct?"
-                    )
+                    if availability != "available":
 
-        # -----------------------------------------------------
-        # CANCEL APPOINTMENT
-        # -----------------------------------------------------
+                        result = {
+                            "success": False,
+                            "message": (
+                                "The requested new appointment slot "
+                                "is not available."
+                            )
+                        }
 
-        elif function_call.name == "cancel_appointment":
+                    else:
 
-            appointment_id = function_call.args["appointment_id"]
+                        pending_reschedules[session_id] = {
+                            "appointment_id": appointment_id,
+                            "new_date": new_date,
+                            "new_time": new_time
+                        }
 
-            result = cancel_appointment(
-                appointment_id
-            )
+                        logger.info(
+                            "Reschedule confirmation requested for appointment %s",
+                            appointment_id
+                        )
 
-        else:
+                        return (
+                            f"The appointment for {appointment['customer_name']} "
+                            f"on {appointment['appointment_date']} at "
+                            f"{appointment['appointment_time']} will be "
+                            f"rescheduled to {new_date} at {new_time}. "
+                            "Is this correct?"
+                        )
 
-            logger.warning(
-                "Unknown function call: %s",
-                function_call.name
-            )
+            # -----------------------------------------------------
+            # CANCEL APPOINTMENT
+            # -----------------------------------------------------
 
-            return "I couldn't process that request."
+            elif function_call.name == "cancel_appointment":
 
-        # -----------------------------------------------------
-        # SEND FUNCTION RESULT BACK TO GEMINI
-        # -----------------------------------------------------
+                appointment_id = function_call.args["appointment_id"]
 
-        function_response_part = types.Part.from_function_response(
-            name=function_call.name,
-            response={
-                "result": result
-            },
-        )
+                result = cancel_appointment(
+                    appointment_id
+                )
 
-        try:
+            else:
 
-            final_response = chat.send_message(function_response_part)
-
-            if not final_response.text:
                 logger.warning(
-                    "Gemini returned empty text after tool execution "
+                    "Unknown function call: %s",
+                    function_call.name
+                )
+
+                return "I couldn't process that request."
+
+            # -----------------------------------------------------
+            # SEND FUNCTION RESULT BACK TO GEMINI
+            # -----------------------------------------------------
+
+            function_response_part = types.Part.from_function_response(
+                name=function_call.name,
+                response={
+                    "result": result
+                },
+            )
+
+            try:
+                response = chat.send_message(function_response_part)
+
+                continue
+
+            except APIError:
+                logger.exception(
+                    "Gemini failed while processing tool response "
                     "for session %s",
                     session_id
                 )
 
                 return (
-                    "Your request was processed, but I couldn't generate "
-                    "a response. Please check the appointment status "
-                    "or try again."
+                    "I couldn't complete the conversation. "
+                    "Please check the appointment status "
+                    "before trying again."
                 )
 
-            return final_response.text
+        # ---------------------------------------------------------
+        # RETURN NORMAL TEXT RESPONSE
+        # ---------------------------------------------------------
 
-        except APIError:
+        if not response.text:
 
-            logger.exception(
-                "Gemini failed while processing tool response "
-                "for session %s",
+            logger.warning(
+                "Gemini returned empty text for session %s",
                 session_id
             )
 
-            return (
-                "Your request was processed, but I couldn't generate "
-                "a response. Please check the appointment status "
-                "or try again."
-            )
+            return "I couldn't generate a response. Please try again."
 
-    # ---------------------------------------------------------
-    # RETURN NORMAL TEXT RESPONSE
-    # ---------------------------------------------------------
-
-    if not response.text:
-
-        logger.warning(
-            "Gemini returned empty text for session %s",
-            session_id
-        )
-
-        return "I couldn't generate a response. Please try again."
-
-    return response.text
+        return response.text
