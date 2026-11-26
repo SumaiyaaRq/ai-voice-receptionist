@@ -458,19 +458,17 @@ def generate_response(message: str, session_id: str) -> str:
 
         parts = response.candidates[0].content.parts or []
 
-        function_call = None
-
-        for part in parts:
-
-            if part.function_call:
-                function_call = part.function_call
-                break
+        function_calls = [
+            part.function_call
+            for part in parts
+            if part.function_call
+        ]
 
         # ---------------------------------------------------------
         # HANDLE FUNCTION CALL
         # ---------------------------------------------------------
 
-        if function_call:
+        if function_calls:
 
             if tool_round >= MAX_TOOL_ROUNDS:
                 logger.warning(
@@ -483,190 +481,240 @@ def generate_response(message: str, session_id: str) -> str:
                     "allowed number of steps. Please check your "
                     "appointment status before trying again."
                 )
+            sensitive_tools = {
+                "book_appointment",
+                "cancel_appointment",
+                "prepare_reschedule"
+            }
 
-            logger.info(
-                "Tool round %s/%s | Session: %s | Function: %s",
-                tool_round + 1,
-                MAX_TOOL_ROUNDS,
-                session_id,
-                function_call.name
-            )
-            # -----------------------------------------------------
-            # VALIDATE APPOINTMENT DATE
-            # -----------------------------------------------------
-
-            if function_call.name == "validate_appointment_date":
-
-                appointment_date = function_call.args["date"]
-
-                result = validate_appointment_date(appointment_date)
-
-            # -----------------------------------------------------
-            # CHECK AVAILABILITY
-            # -----------------------------------------------------
-
-            elif function_call.name == "check_availability":
-
-                appointment_date = function_call.args["date"]
-                appointment_time = function_call.args["time"]
-
-                result = check_availability(
-                    appointment_date,
-                    appointment_time
+            if len(function_calls) > 1 and any(
+                call.name in sensitive_tools
+                for call in function_calls
+            ):
+                logger.warning(
+                    "Sensitive tool batch prevented for session %s",
+                    session_id
                 )
 
+                chats.pop(session_id, None)
 
-            # -----------------------------------------------------
-            # BOOK APPOINTMENT
-            # -----------------------------------------------------
-
-            elif function_call.name == "book_appointment":
-
-                appointment_date = function_call.args["date"]
-                appointment_time = function_call.args["time"]
-                customer_name = function_call.args["customer_name"]
-
-                booking_key = (
-                    appointment_date,
-                    appointment_time,
-                    customer_name.strip().lower()
+                return (
+                    "Please submit one appointment-changing "
+                    "request at a time."
                 )
+            
+            function_response_parts = []
 
-                if booking_key in executed_bookings:
+            for function_call in function_calls:
 
-                    logger.warning(
-                        "Repeated booking call prevented for session %s",
-                        session_id
+                logger.info(
+                    "Tool round %s/%s | Session: %s | Function: %s",
+                    tool_round + 1,
+                    MAX_TOOL_ROUNDS,
+                    session_id,
+                    function_call.name
+                )
+                # -----------------------------------------------------
+                # VALIDATE APPOINTMENT DATE
+                # -----------------------------------------------------
+
+                if function_call.name == "validate_appointment_date":
+
+                    appointment_date = function_call.args["date"]
+
+                    result = validate_appointment_date(appointment_date)
+
+                # -----------------------------------------------------
+                # CHECK AVAILABILITY
+                # -----------------------------------------------------
+
+                elif function_call.name == "check_availability":
+
+                    appointment_date = function_call.args["date"]
+                    appointment_time = function_call.args["time"]
+
+                    result = check_availability(
+                        appointment_date,
+                        appointment_time
                     )
 
-                    result = executed_bookings[booking_key]
 
-                else:
+                # -----------------------------------------------------
+                # BOOK APPOINTMENT
+                # -----------------------------------------------------
 
-                    result = book_appointment(
+                elif function_call.name == "book_appointment":
+
+                    appointment_date = function_call.args["date"]
+                    appointment_time = function_call.args["time"]
+                    customer_name = function_call.args["customer_name"]
+
+                    booking_key = (
                         appointment_date,
                         appointment_time,
-                        customer_name
+                        customer_name.strip().lower()
                     )
 
-                    executed_bookings[booking_key] = result
-            # -----------------------------------------------------
-            # LOOK UP APPOINTMENT
-            # -----------------------------------------------------
+                    if booking_key in executed_bookings:
 
-            elif function_call.name == "get_appointment_by_id":
-
-                appointment_id = function_call.args["appointment_id"]
-
-                result = get_appointment_by_id(
-                    appointment_id
-                )
-
-            # -----------------------------------------------------
-            # PREPARE RESCHEDULING
-            # -----------------------------------------------------
-
-            elif function_call.name == "prepare_reschedule":
-
-                appointment_id = function_call.args["appointment_id"]
-                new_date = function_call.args["new_date"]
-                new_time = function_call.args["new_time"]
-
-                appointment = get_appointment_by_id(
-                    appointment_id
-                )
-
-                if not appointment:
-
-                    result = {
-                        "success": False,
-                        "message": (
-                            f"No appointment was found "
-                            f"with ID {appointment_id}."
+                        logger.warning(
+                            "Repeated booking call prevented for session %s",
+                            session_id
                         )
-                    }
 
-                elif appointment["status"] != "booked":
+                        result = executed_bookings[booking_key]
 
-                    result = {
-                        "success": False,
-                        "message": (
-                            "This appointment is not currently booked."
+                    else:
+
+                        result = book_appointment(
+                            appointment_date,
+                            appointment_time,
+                            customer_name
                         )
-                    }
 
-                else:
+                        executed_bookings[booking_key] = result
+                # -----------------------------------------------------
+                # LOOK UP APPOINTMENT
+                # -----------------------------------------------------
 
-                    availability = check_availability(
-                        new_date,
-                        new_time
+                elif function_call.name == "get_appointment_by_id":
+
+                    appointment_id = function_call.args["appointment_id"]
+
+                    result = get_appointment_by_id(
+                        appointment_id
                     )
 
-                    if availability != "available":
+                # -----------------------------------------------------
+                # PREPARE RESCHEDULING
+                # -----------------------------------------------------
+
+                elif function_call.name == "prepare_reschedule":
+
+                    appointment_id = function_call.args["appointment_id"]
+                    new_date = function_call.args["new_date"]
+                    new_time = function_call.args["new_time"]
+
+                    appointment = get_appointment_by_id(
+                        appointment_id
+                    )
+
+                    if not appointment:
 
                         result = {
                             "success": False,
                             "message": (
-                                "The requested new appointment slot "
-                                "is not available."
+                                f"No appointment was found "
+                                f"with ID {appointment_id}."
+                            )
+                        }
+
+                    elif appointment["status"] != "booked":
+
+                        result = {
+                            "success": False,
+                            "message": (
+                                "This appointment is not currently booked."
                             )
                         }
 
                     else:
 
-                        pending_reschedules[session_id] = {
-                            "appointment_id": appointment_id,
-                            "new_date": new_date,
-                            "new_time": new_time
+                        availability = check_availability(
+                            new_date,
+                            new_time
+                        )
+
+                        if availability != "available":
+
+                            result = {
+                                "success": False,
+                                "message": (
+                                    "The requested new appointment slot "
+                                    "is not available."
+                                )
+                            }
+
+                        else:
+
+                            pending_reschedules[session_id] = {
+                                "appointment_id": appointment_id,
+                                "new_date": new_date,
+                                "new_time": new_time
+                            }
+
+                            logger.info(
+                                "Reschedule confirmation requested for appointment %s",
+                                appointment_id
+                            )
+                            chats.pop(session_id, None)
+                            return (
+                                f"The appointment for {appointment['customer_name']} "
+                                f"on {appointment['appointment_date']} at "
+                                f"{appointment['appointment_time']} will be "
+                                f"rescheduled to {new_date} at {new_time}. "
+                                "Is this correct?"
+                            )
+
+                # -----------------------------------------------------
+                # CANCEL APPOINTMENT
+                # -----------------------------------------------------
+
+                elif function_call.name == "cancel_appointment":
+
+                    appointment_id = function_call.args["appointment_id"]
+
+                    appointment = get_appointment_by_id(appointment_id)
+
+                    if not appointment:
+                        result = {
+                            "success": False,
+                            "message": "Appointment not found."
                         }
 
-                        logger.info(
-                            "Reschedule confirmation requested for appointment %s",
-                            appointment_id
-                        )
+                    elif appointment["status"] != "booked":
+                        result = {
+                            "success": False,
+                            "message": "This appointment is not currently booked."
+                        }
+
+                    else:
+                        pending_cancellations[session_id] = appointment_id
+
+                        chats.pop(session_id, None)
 
                         return (
-                            f"The appointment for {appointment['customer_name']} "
-                            f"on {appointment['appointment_date']} at "
-                            f"{appointment['appointment_time']} will be "
-                            f"rescheduled to {new_date} at {new_time}. "
-                            "Is this correct?"
+                            f"Would you like to cancel the appointment "
+                            f"for {appointment['customer_name']} "
+                            f"on {appointment['appointment_date']} "
+                            f"at {appointment['appointment_time']}?"
                         )
+                else:
 
-            # -----------------------------------------------------
-            # CANCEL APPOINTMENT
-            # -----------------------------------------------------
+                    logger.warning(
+                        "Unknown function call: %s",
+                        function_call.name
+                    )
 
-            elif function_call.name == "cancel_appointment":
+                    return "I couldn't process that request."
 
-                appointment_id = function_call.args["appointment_id"]
+                # -----------------------------------------------------
+                # SEND FUNCTION RESULT BACK TO GEMINI
+                # -----------------------------------------------------
 
-                result = cancel_appointment(
-                    appointment_id
+                function_response_part = types.Part(
+                    function_response=types.FunctionResponse(
+                        id=function_call.id,
+                        name=function_call.name,
+                        response={
+                            "result": result
+                        },
+                    )
                 )
-
-            else:
-
-                logger.warning(
-                    "Unknown function call: %s",
-                    function_call.name
-                )
-
-                return "I couldn't process that request."
-
-            # -----------------------------------------------------
-            # SEND FUNCTION RESULT BACK TO GEMINI
-            # -----------------------------------------------------
-
-            function_response_part = types.Part.from_function_response(
-                name=function_call.name,
-                response={
-                    "result": result
-                },
-            )
+                function_response_parts.append(function_response_part)
 
             try:
-                response = chat.send_message(function_response_part)
+                response = chat.send_message(function_response_parts)
 
                 continue
 
