@@ -315,37 +315,13 @@ def handle_reschedule_confirmation(
 
         return "Okay, I won't reschedule the appointment."
 
-    return None
+    return (
+        "A rescheduling confirmation is pending. "
+        "Please reply with yes to confirm or no to decline."
+    )
 
 
 def generate_response(message: str, session_id: str) -> str:
-
-    # ---------------------------------------------------------
-    # CREATE / GET CHAT SESSION
-    # ---------------------------------------------------------
-
-    if session_id not in chats:
-        try:
-            chats[session_id] = client.chats.create(
-                model="gemini-2.5-flash",
-                config={
-                    "system_instruction": SYSTEM_INSTRUCTION,
-                    "tools": [tools],
-                },
-            )
-
-        except APIError:
-            logger.exception(
-                "Gemini chat initialization failed for session %s",
-                session_id
-            )
-
-            return (
-                "I'm having trouble connecting to the AI service. "
-                "Please try again shortly."
-            )
-
-    chat = chats[session_id]
 
     # ---------------------------------------------------------
     # HANDLE RESCHEDULING CONFIRMATION
@@ -409,6 +385,35 @@ def generate_response(message: str, session_id: str) -> str:
             pending_cancellations.pop(session_id)
 
             return "Okay, I won't cancel the appointment."
+
+
+
+    # ---------------------------------------------------------
+    # CREATE / GET CHAT SESSION
+    # ---------------------------------------------------------
+
+    if session_id not in chats:
+        try:
+            chats[session_id] = client.chats.create(
+                model="gemini-2.5-flash",
+                config={
+                    "system_instruction": SYSTEM_INSTRUCTION,
+                    "tools": [tools],
+                },
+            )
+
+        except APIError:
+            logger.exception(
+                "Gemini chat initialization failed for session %s",
+                session_id
+            )
+
+            return (
+                "I'm having trouble connecting to the AI service. "
+                "Please try again shortly."
+            )
+
+    chat = chats[session_id]
 
     # ---------------------------------------------------------
     # SEND USER MESSAGE TO GEMINI
